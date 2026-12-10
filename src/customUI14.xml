@@ -1,0 +1,19 @@
+<customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui" onLoad="OT_RibbonLoad">
+  <ribbon>
+    <tabs>
+      <tab idMso="TabView">
+        <group id="otGroup" label="Workbook Tabs">
+          <toggleButton id="otToggle" label="Tab Bar" size="large" imageMso="WindowSwitchWindowsMenuExcel"
+                        getPressed="OT_RibbonPressed" onAction="OT_RibbonToggle"
+                        screentip="Tab Bar" supertip="Show or hide the workbook tabs above the sheet."/>
+          <button id="otSaveAll" label="Save All" imageMso="FileSave" onAction="OT_RibbonButton"
+                  screentip="Save All" supertip="Save every open workbook that has unsaved changes."/>
+          <button id="otCloseAll" label="Close All" imageMso="FileClose" onAction="OT_RibbonButton"
+                  screentip="Close All" supertip="Close every open workbook. Excel asks about unsaved changes."/>
+          <button id="otOptions" label="Options" imageMso="PropertySheet" onAction="OT_RibbonButton"
+                  screentip="Workbook Tabs Options" supertip="Tab bar position, tab width, mouse and keyboard settings."/>
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>
