@@ -7,7 +7,7 @@ Attribute VB_Name = "modOTMain"
 '==============================================================================
 Option Explicit
 
-Public Const OT_VERSION As String = "1.0.0"
+Public Const OT_VERSION As String = "1.1.0"
 Public Const OT_BAR_CAPTION As String = "WorkbookTabsBar{5D1C7A3E}"
 
 Public g_Bar As frmOTBar
