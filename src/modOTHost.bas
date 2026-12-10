@@ -31,9 +31,18 @@ Private m_BandAtBottom As Boolean
 Private m_LastBarW As Long
 Private m_LastFg As LongPtr
 Private m_InTick As Boolean
+Private m_TimerOn As Boolean
 
-Public Function HostInit(ByVal barCaption As String) As Boolean
-    g_BarHwnd = apiFindWindow("ThunderDFrame", barCaption)
+' The bar's caption while it is still a top-level window. It includes the
+' process ID, so another Excel instance starting at the same moment cannot
+' pick up our form.
+Public Function BarCaption() As String
+    BarCaption = OT_BAR_CAPTION & "#" & CStr(apiGetCurrentProcessId())
+End Function
+
+Public Function HostInit() As Boolean
+    InitWin32
+    g_BarHwnd = apiFindWindow("ThunderDFrame", BarCaption())
     If g_BarHwnd = 0 Then Exit Function
     If m_ParkHwnd = 0 Then
         m_ParkHwnd = apiCreateWindowEx(0, "STATIC", "WorkbookTabsParking", WS_POPUP, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -46,15 +55,63 @@ Public Function HostInit(ByVal barCaption As String) As Boolean
     m_BandPx = 0
     m_LastBarW = 0
     m_LastFg = 0
-    ' The timer belongs to the bar window, so it dies with the bar.
-    apiSetTimer g_BarHwnd, TIMER_ID, TIMER_MS, AddressOf OT_TimerProc
+    m_TimerOn = False
+    If Not DebuggerRisk() Then StartTimer
     HostInit = True
 End Function
 
 ' Stop the timer and give the grid its space back. Call before unloading the bar.
 Public Sub HostStop()
-    If g_BarHwnd <> 0 Then apiKillTimer g_BarHwnd, TIMER_ID
+    StopTimer
     HostPark
+End Sub
+
+'------------------------------------------------------------------------------
+' The window timer and VBA break mode
+'
+' If a SetTimer callback fires while VBA is in break mode - in ANY open
+' workbook or add-in, e.g. the user debugging their own macro - Excel crashes.
+' No check inside the callback can prevent that. So the timer is stopped
+' while a break is likely: when the VBA editor is visible, or a dialog box is
+' active (an unhandled error shows its End/Debug box before break mode
+' starts). Excel events and a deferred refresh start it again once that is
+' over (HostWake).
+' A Stop statement or breakpoint hit while the editor is hidden is not
+' covered.
+'------------------------------------------------------------------------------
+Private Sub StartTimer()
+    If m_TimerOn Or g_BarHwnd = 0 Then Exit Sub
+    ' The timer belongs to the bar window, so it dies with the bar.
+    m_TimerOn = (apiSetTimer(g_BarHwnd, TIMER_ID, TIMER_MS, AddressOf OT_TimerProc) <> 0)
+End Sub
+
+Private Sub StopTimer()
+    If m_TimerOn And g_BarHwnd <> 0 Then apiKillTimer g_BarHwnd, TIMER_ID
+    m_TimerOn = False
+End Sub
+
+Private Function DebuggerRisk() As Boolean
+    Dim h As LongPtr
+    Do
+        h = apiFindWindowEx(0, h, "wndclass_desked_gsk", vbNullString)   ' VBA editor
+        If h = 0 Then Exit Do
+        If IsOwnProcess(h) Then
+            If apiIsWindowVisible(h) <> 0 Then DebuggerRisk = True: Exit Function
+            Exit Do
+        End If
+    Loop
+    DebuggerRisk = (ClassNameOf(apiGetActiveWindow()) = "#32770")
+End Function
+
+' Called from Excel events and deferred calls, never from the timer. Starts
+' the timer again when it is safe; until then does the timer's work.
+Public Sub HostWake()
+    If m_TimerOn Or g_BarHwnd = 0 Or g_ShuttingDown Then Exit Sub
+    If DebuggerRisk() Then
+        HostPoll
+    Else
+        StartTimer
+    End If
 End Sub
 
 ' Call after the bar has been unloaded.
@@ -150,7 +207,9 @@ Public Function HostLayout(Optional ByVal force As Boolean) As Boolean
 
     bandPx = CLng(BAR_HEIGHT_PT * WindowDpi(g_HostHwnd) / 72#)
     barW = r.Right - r.Left
-    If barW < 60 Or (r.Bottom - r.Top) < bandPx * 3 Then
+    ' About 80 points wide at the least, at any DPI, so the bar always has room
+    ' for one tab and its buttons.
+    If barW < bandPx * 4 Or (r.Bottom - r.Top) < bandPx * 3 Then
         ' Window too small (or minimised): no bar, leave the grid alone.
         apiShowWindow g_BarHwnd, SW_HIDE
         m_BandPx = 0
@@ -175,9 +234,22 @@ Public Function HostLayout(Optional ByVal force As Boolean) As Boolean
     End If
 End Function
 
-' Runs every TIMER_MS. Only cheap window checks here; anything that touches
-' the Excel object model is queued with Application.OnTime instead.
+' Runs every TIMER_MS.
 Public Sub HostTick()
+    If DebuggerRisk() Then
+        StopTimer                   ' see "The window timer and VBA break mode"
+        ' Excel runs this once VBA is idle again (never in break mode). It
+        ' lays the bar out and restarts the timer if it is safe by then -
+        ' e.g. after End in an error box, when no other event may follow.
+        RequestRefresh
+    Else
+        HostPoll
+    End If
+End Sub
+
+' Only cheap window checks here; anything that touches the Excel object model
+' is queued with Application.OnTime instead.
+Private Sub HostPoll()
     Dim fg As LongPtr
     If m_InTick Then Exit Sub
     m_InTick = True
@@ -230,7 +302,7 @@ End Function
 
 ' Move window dst to the same place and state (normal/maximised) as src.
 Public Sub MatchPlacement(ByVal src As LongPtr, ByVal dst As LongPtr)
-    Dim wp As OT_PLACEMENT, cur As OT_PLACEMENT
+    Dim wp As OT_PLACEMENT, cur As OT_PLACEMENT, rs As OT_RECT, rd As OT_RECT
     If src = 0 Or dst = 0 Or src = dst Then Exit Sub
     If apiIsWindow(src) = 0 Or apiIsWindow(dst) = 0 Then Exit Sub
     If apiIsIconic(src) <> 0 Then Exit Sub
@@ -240,12 +312,24 @@ Public Sub MatchPlacement(ByVal src As LongPtr, ByVal dst As LongPtr)
     apiGetWindowPlacement dst, cur
     If wp.ShowCmd = SW_SHOWMAXIMIZED Then
         If cur.ShowCmd = SW_SHOWMAXIMIZED And SameRect(cur.NormalPosition, wp.NormalPosition) Then Exit Sub
-    Else
-        wp.ShowCmd = SW_SHOWNOACTIVATE
-        If cur.ShowCmd = SW_SHOWNORMAL And SameRect(cur.NormalPosition, wp.NormalPosition) Then Exit Sub
+        wp.Flags = 0
+        apiSetWindowPlacement dst, wp
+        Exit Sub
     End If
+
+    ' A window snapped to half the screen (Win+Left/Right) is not where its
+    ' placement says: that holds the size it had before it was snapped. So
+    ' compare and copy the actual window rectangle.
+    apiGetWindowRect src, rs
+    apiGetWindowRect dst, rd
+    If cur.ShowCmd = SW_SHOWNORMAL And SameRect(rs, rd) Then Exit Sub
+    wp.ShowCmd = SW_SHOWNOACTIVATE
     wp.Flags = 0
-    apiSetWindowPlacement dst, wp
+    apiSetWindowPlacement dst, wp                 ' restore dst if it is maximised
+    apiGetWindowRect dst, rd
+    If Not SameRect(rs, rd) Then
+        apiSetWindowPos dst, 0, rs.Left, rs.Top, rs.Right - rs.Left, rs.Bottom - rs.Top, SWP_NOZORDER Or SWP_NOACTIVATE
+    End If
 End Sub
 
 Public Function BarHasFocus() As Boolean

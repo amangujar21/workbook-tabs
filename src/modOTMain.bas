@@ -17,12 +17,14 @@ Private m_AppEvents As clsOTAppEvents
 Private m_Ribbon As IRibbonUI
 Private m_Uninstalling As Boolean
 Private m_ReviveScheduled As Boolean
+Private m_Started As Boolean
 
 '==============================================================================
 ' Start-up / shut-down (called from ThisWorkbook)
 '==============================================================================
 Public Sub OT_Startup()
     On Error GoTo Fail
+    m_Started = True
     g_ShuttingDown = False
     LoadOptions
     LoadPalette
@@ -60,7 +62,7 @@ Public Sub ReviveSoon()
     ' Excel is quitting, it drops the call.
     If m_ReviveScheduled Or m_Uninstalling Or Not g_ShuttingDown Then Exit Sub
     On Error Resume Next
-    Application.OnTime Now, "'" & ThisWorkbook.Name & "'!OT_Revive"
+    Application.OnTime Now, MacroRef("OT_Revive")
     m_ReviveScheduled = (Err.Number = 0)
 End Sub
 
@@ -69,6 +71,16 @@ Public Sub OT_Revive()
     If g_ShuttingDown And Not m_Uninstalling Then OT_Startup
 End Sub
 
+' A VBA reset of this project (End after an unhandled error, the Reset button,
+' editing this add-in's code) clears every variable and unloads the bar, but
+' Excel still calls the shortcut, ribbon, menu and OnTime procedures by name.
+' They call this first, so the add-in starts again instead of running with
+' empty options (and saving those over the user's own).
+Private Function Running() As Boolean
+    If Not m_Started And Not g_ShuttingDown Then OT_Startup
+    Running = m_Started And Not g_ShuttingDown
+End Function
+
 Public Sub BarCreate()
     If Not g_Bar Is Nothing Then Exit Sub
     On Error GoTo Fail
@@ -76,7 +88,7 @@ Public Sub BarCreate()
     prevActive = apiGetActiveWindow()
     Set g_Bar = New frmOTBar
     g_Bar.Show vbModeless
-    If Not HostInit(OT_BAR_CAPTION) Then GoTo Fail
+    If Not HostInit() Then GoTo Fail
     ' Show activated the form; give activation back to the Excel window.
     If prevActive <> 0 And prevActive <> g_BarHwnd Then
         If apiIsWindow(prevActive) <> 0 Then apiSetActiveWindow prevActive
@@ -164,32 +176,39 @@ End Sub
 ' Excel did not quit after all: start again (see ReviveSoon).
 Public Sub OT_DeferredRefresh()
     On Error Resume Next
-    If g_ShuttingDown Then OT_Revive Else DeferredRefreshRun
+    If g_ShuttingDown Then
+        OT_Revive
+    ElseIf Running() Then
+        DeferredRefreshRun
+    End If
 End Sub
 
 Public Sub OT_RunPending()
     On Error Resume Next
-    If g_ShuttingDown Then OT_Revive Else RunPending
+    If g_ShuttingDown Then
+        OT_Revive
+    ElseIf Running() Then
+        RunPending
+    End If
 End Sub
 
 '==============================================================================
 ' Keyboard shortcuts
 '==============================================================================
 Public Sub ApplyKeys()
-    Dim p As String, i As Long, keysOn As Boolean
+    Dim i As Long, keysOn As Boolean
     On Error Resume Next
-    p = "'" & ThisWorkbook.Name & "'!"
     keysOn = (Not g_ShuttingDown) And g_Opt.ShowBar
     If keysOn And g_Opt.CtrlTab Then
-        Application.OnKey "^{TAB}", p & "OT_NextTab"
-        Application.OnKey "^+{TAB}", p & "OT_PrevTab"
+        Application.OnKey "^{TAB}", MacroRef("OT_NextTab")
+        Application.OnKey "^+{TAB}", MacroRef("OT_PrevTab")
     Else
         Application.OnKey "^{TAB}"
         Application.OnKey "^+{TAB}"
     End If
     For i = 1 To 9
         If keysOn And g_Opt.AltNumber Then
-            Application.OnKey "%" & i, p & "OT_GoTab" & i
+            Application.OnKey "%" & i, MacroRef("OT_GoTab" & i)
         Else
             Application.OnKey "%" & i
         End If
@@ -198,23 +217,28 @@ End Sub
 
 Public Sub OT_NextTab()
     On Error Resume Next
-    StepTab 1
+    If Running() Then StepTab 1
 End Sub
 
 Public Sub OT_PrevTab()
     On Error Resume Next
-    StepTab -1
+    If Running() Then StepTab -1
 End Sub
 
-Public Sub OT_GoTab1(): On Error Resume Next: GoToTab 1: End Sub
-Public Sub OT_GoTab2(): On Error Resume Next: GoToTab 2: End Sub
-Public Sub OT_GoTab3(): On Error Resume Next: GoToTab 3: End Sub
-Public Sub OT_GoTab4(): On Error Resume Next: GoToTab 4: End Sub
-Public Sub OT_GoTab5(): On Error Resume Next: GoToTab 5: End Sub
-Public Sub OT_GoTab6(): On Error Resume Next: GoToTab 6: End Sub
-Public Sub OT_GoTab7(): On Error Resume Next: GoToTab 7: End Sub
-Public Sub OT_GoTab8(): On Error Resume Next: GoToTab 8: End Sub
-Public Sub OT_GoTab9(): On Error Resume Next: GoToTab 9: End Sub
+Private Sub GoTabKey(ByVal n As Long)
+    On Error Resume Next
+    If Running() Then GoToTab n
+End Sub
+
+Public Sub OT_GoTab1(): GoTabKey 1: End Sub
+Public Sub OT_GoTab2(): GoTabKey 2: End Sub
+Public Sub OT_GoTab3(): GoTabKey 3: End Sub
+Public Sub OT_GoTab4(): GoTabKey 4: End Sub
+Public Sub OT_GoTab5(): GoTabKey 5: End Sub
+Public Sub OT_GoTab6(): GoTabKey 6: End Sub
+Public Sub OT_GoTab7(): GoTabKey 7: End Sub
+Public Sub OT_GoTab8(): GoTabKey 8: End Sub
+Public Sub OT_GoTab9(): GoTabKey 9: End Sub
 
 '==============================================================================
 ' Menus
@@ -224,7 +248,7 @@ Public Sub OT_MenuClick()
     On Error Resume Next
     cmd = Application.CommandBars.ActionControl.Parameter
     On Error GoTo 0
-    If Len(cmd) > 0 Then RunCommand cmd, g_MenuHwnd
+    If Len(cmd) > 0 And Running() Then RunCommand cmd, g_MenuHwnd
 End Sub
 
 Public Sub ShowOptions()
@@ -242,15 +266,17 @@ Public Sub OT_RibbonLoad(ribbon As IRibbonUI)
 End Sub
 
 Public Sub OT_RibbonPressed(control As IRibbonControl, ByRef returnedVal)
+    If Not m_Started Then LoadOptions      ' asked before start-up or after a reset
     returnedVal = g_Opt.ShowBar
 End Sub
 
 Public Sub OT_RibbonToggle(control As IRibbonControl, pressed As Boolean)
     On Error Resume Next
-    SetBarVisible pressed
+    If Running() Then SetBarVisible pressed
 End Sub
 
 Public Sub OT_RibbonButton(control As IRibbonControl)
+    If Not Running() Then Exit Sub
     Select Case control.ID
         Case "otNew":      RunCommand "new", 0
         Case "otSaveAll":  RunCommand "saveall", 0

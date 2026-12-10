@@ -49,6 +49,7 @@ Public Sub RefreshTabs()
     If g_Bar Is Nothing Then Exit Sub
     If BarIsDead() Then RecoverBar
     If g_Bar Is Nothing Then Exit Sub
+    HostWake
     m_InRefresh = True
     On Error GoTo Done
 
@@ -189,11 +190,19 @@ Private Function WindowStillOpen(ByVal h As LongPtr) As Boolean
     WindowStillOpen = Not (WindowOf(h) Is Nothing)
 End Function
 
+Private Function VisibleWindowCount(ByVal wb As Object) As Long
+    Dim wn As Object
+    For Each wn In wb.Windows
+        If wn.Visible Then VisibleWindowCount = VisibleWindowCount + 1
+    Next wn
+End Function
+
 ' Unsaved-changes marker. Called from sheet events, so it must be cheap.
 Public Sub CheckDirty(ByVal wb As Object)
     Dim i As Long, d As Boolean, fn As String, changed As Boolean
     If g_Bar Is Nothing Then Exit Sub
     If BarIsDead() Then RequestRefresh: Exit Sub
+    HostWake
     If g_TabCount = 0 Or wb Is Nothing Then Exit Sub
     d = Not wb.Saved
     fn = wb.FullName
@@ -212,11 +221,17 @@ End Sub
 ' Deferred work. Clicks on the bar and timer checks queue work here so that it
 ' runs outside the bar's own event handlers, when Excel is ready.
 '==============================================================================
+' "'WorkbookTabs.xlam'!Proc" for OnTime, OnKey and OnAction. An apostrophe in
+' the file name must be doubled inside the quotes.
+Public Function MacroRef(ByVal proc As String) As String
+    MacroRef = "'" & Replace(ThisWorkbook.Name, "'", "''") & "'!" & proc
+End Function
+
 Public Sub RequestRefresh()
     If m_RefreshPending Or g_ShuttingDown Then Exit Sub
     On Error Resume Next
     m_RefreshAt = Now
-    Application.OnTime m_RefreshAt, "'" & ThisWorkbook.Name & "'!OT_DeferredRefresh"
+    Application.OnTime m_RefreshAt, MacroRef("OT_DeferredRefresh")
     If Err.Number = 0 Then m_RefreshPending = True
 End Sub
 
@@ -226,20 +241,25 @@ Public Sub DeferredRefreshRun()
 End Sub
 
 Public Sub QueueCommand(ByVal cmd As String, ByVal h As LongPtr)
-    On Error Resume Next
     If m_Queue Is Nothing Then Set m_Queue = New Collection
+    If Not m_QueueScheduled Then
+        On Error Resume Next
+        m_QueueAt = Now
+        Application.OnTime m_QueueAt, MacroRef("OT_RunPending")
+        m_QueueScheduled = (Err.Number = 0)
+        On Error GoTo 0
+        ' Nothing would run the command; don't leave it to fire with a later one.
+        If Not m_QueueScheduled Then Exit Sub
+    End If
     m_Queue.Add cmd & "|" & CStr(h)
-    If m_QueueScheduled Then Exit Sub
-    m_QueueAt = Now
-    Application.OnTime m_QueueAt, "'" & ThisWorkbook.Name & "'!OT_RunPending"
-    If Err.Number = 0 Then m_QueueScheduled = True
 End Sub
 
 Public Sub RunPending()
     Dim item As String, p As Long
     m_QueueScheduled = False
-    If m_Queue Is Nothing Then Exit Sub
-    Do While m_Queue.Count > 0
+    ' A command can show a dialog, and the queue can be cleared meanwhile.
+    Do While Not m_Queue Is Nothing
+        If m_Queue.Count = 0 Then Exit Do
         item = m_Queue(1)
         m_Queue.Remove 1
         p = InStrRev(item, "|")
@@ -255,8 +275,8 @@ Public Sub CancelScheduled(ByVal unschedule As Boolean)
     ' (otherwise Excel would re-open the add-in to run them).
     If unschedule Then
         On Error Resume Next
-        If m_RefreshPending Then Application.OnTime m_RefreshAt, "'" & ThisWorkbook.Name & "'!OT_DeferredRefresh", , False
-        If m_QueueScheduled Then Application.OnTime m_QueueAt, "'" & ThisWorkbook.Name & "'!OT_RunPending", , False
+        If m_RefreshPending Then Application.OnTime m_RefreshAt, MacroRef("OT_DeferredRefresh"), , False
+        If m_QueueScheduled Then Application.OnTime m_QueueAt, MacroRef("OT_RunPending"), , False
     End If
     m_RefreshPending = False
     m_QueueScheduled = False
@@ -275,6 +295,13 @@ Public Sub RunCommand(ByVal cmd As String, ByVal h As LongPtr)
         cmd = Left$(cmd, p - 1)
     End If
     idx = IndexOfHwnd(h)
+    ' A command for one tab does nothing if that tab closed in the meantime.
+    ' ("closeright" would otherwise close tabs from -1 + 1 = 0: all of them.)
+    Select Case cmd
+    Case "activate", "close", "closeothers", "closeleft", "closeright", "save", "saveas", _
+         "rename", "copypath", "openfolder", "color", "move"
+        If idx < 0 Then Exit Sub
+    End Select
     On Error GoTo Fail
     Select Case cmd
         Case "activate":    ActivateTab idx
@@ -368,7 +395,9 @@ Private Sub CloseHwnds(hs() As LongPtr, ByVal n As Long)
             If hs(i) = g_HostHwnd Then HostPark
             Set wb = wn.Parent
             On Error Resume Next
-            If wb.Windows.Count > 1 Then
+            ' Count visible windows only: closing the last visible one must
+            ' close the workbook, not leave it open behind a hidden window.
+            If VisibleWindowCount(wb) > 1 Then
                 wn.Close
             Else
                 wb.Close           ' Excel asks about unsaved changes
@@ -400,6 +429,7 @@ End Sub
 
 Private Sub SaveAll()
     Dim i As Long, wn As Object, wb As Object, done As String, hs() As LongPtr, n As Long
+    Dim failed As String
     If g_TabCount = 0 Then Exit Sub
     ReDim hs(0 To g_TabCount - 1)
     For i = 0 To g_TabCount - 1
@@ -413,23 +443,33 @@ Private Sub SaveAll()
             Set wb = wn.Parent
             If InStr(done, "|" & wb.FullName & "|") = 0 Then
                 done = done & wb.FullName & "|"
-                If Not wb.Saved And Not wb.ReadOnly Then
-                    If Len(wb.Path) = 0 Then
+                If Not wb.Saved Then
+                    If Len(wb.Path) = 0 Or wb.ReadOnly Then
+                        ' Never saved, or read-only: Save As, as for a single tab.
                         ActivateTab IndexOfHwnd(hs(i))
                         Application.Dialogs(xlDialogSaveAs).Show
                     Else
+                        ' One workbook that can't be saved (locked, disk full...)
+                        ' must not stop the others. Report it at the end.
+                        On Error Resume Next
                         wb.Save
+                        If Err.Number <> 0 Then failed = failed & vbCrLf & wb.Name & ":  " & Err.Description
+                        On Error GoTo 0
                     End If
                 End If
             End If
         End If
     Next i
     RefreshTabs
+    If Len(failed) > 0 Then
+        MsgBox "These workbooks could not be saved:" & vbCrLf & failed, vbExclamation, "Workbook Tabs"
+    End If
 End Sub
 
 Private Sub RenameTab(ByVal idx As Long)
     Dim wn As Object, wb As Object, oldFull As String, ext As String, base As String
     Dim newName As String, newFull As String, p As Long, color As Long
+    Dim errNum As Long, errText As String
     If idx < 0 Then Exit Sub
     Set wn = WindowOf(g_Tabs(idx).hwnd)
     If wn Is Nothing Then Exit Sub
@@ -448,7 +488,8 @@ Private Sub RenameTab(ByVal idx As Long)
         MsgBox "This workbook is open read-only, so it can't be renamed.", vbInformation, "Workbook Tabs"
         Exit Sub
     End If
-    If wb.HasPassword Then
+    ' SaveAs below passes no passwords, so it would drop them.
+    If wb.HasPassword Or wb.WriteReserved Then
         MsgBox "Password-protected workbooks can't be renamed from here.", vbInformation, "Workbook Tabs"
         Exit Sub
     End If
@@ -469,8 +510,18 @@ Private Sub RenameTab(ByVal idx As Long)
         Exit Sub
     End If
     If LCase$(Right$(newName, Len(ext))) <> LCase$(ext) Then newName = newName & ext
+    If newName = wb.Name Then Exit Sub
+    If LCase$(newName) = LCase$(wb.Name) Then
+        ' Windows file names ignore case: this would save over the open file
+        ' and then delete it.
+        MsgBox "A rename that only changes upper and lower case isn't possible from here.", _
+               vbInformation, "Workbook Tabs"
+        Exit Sub
+    End If
     newFull = wb.Path & Application.PathSeparator & newName
-    If Len(Dir$(newFull)) > 0 Then
+    ' Not Dir$: it skips hidden files and reads "?" (from characters outside
+    ' the ANSI code page) as a wildcard.
+    If PathExists(newFull) Then
         MsgBox """" & newName & """ already exists in this folder.", vbExclamation, "Workbook Tabs"
         Exit Sub
     End If
@@ -480,17 +531,27 @@ Private Sub RenameTab(ByVal idx As Long)
     End If
 
     color = g_Tabs(idx).Color
+    ' Alerts are switched back on even if SaveAs fails (bad name, no access...).
     Application.DisplayAlerts = False
-    wb.SaveAs Filename:=newFull, FileFormat:=wb.FileFormat
-    Application.DisplayAlerts = True
-    If wb.FullName <> newFull Then Exit Sub
     On Error Resume Next
-    Kill oldFull
-    If Err.Number <> 0 Then
+    wb.SaveAs Filename:=newFull, FileFormat:=wb.FileFormat
+    errNum = Err.Number
+    errText = Err.Description
+    On Error GoTo 0
+    Application.DisplayAlerts = True
+    If errNum <> 0 Then
+        MsgBox "The workbook could not be renamed." & vbCrLf & vbCrLf & errText, vbExclamation, "Workbook Tabs"
+        RefreshTabs
+        Exit Sub
+    End If
+    ' Delete the old file only once the workbook is in the new one.
+    If LCase$(wb.FullName) <> LCase$(newFull) Then RefreshTabs: Exit Sub
+    ' Not Kill: it takes wildcards, and a name with characters outside the
+    ' ANSI code page reaches it with "?" in place of them.
+    If Not DeleteOneFile(oldFull) Then
         MsgBox "Saved as """ & newName & """, but the old file could not be deleted:" & vbCrLf & oldFull, _
                vbExclamation, "Workbook Tabs"
     End If
-    On Error GoTo 0
     If color >= 0 Then StoreTabColor oldFull, -1
     RefreshTabs
 End Sub
@@ -501,7 +562,10 @@ End Function
 
 Private Sub CopyPath(ByVal idx As Long)
     If idx < 0 Then Exit Sub
-    CopyTextToClipboard g_Tabs(idx).FullName
+    If Not CopyTextToClipboard(g_Tabs(idx).FullName) Then
+        MsgBox "Could not copy the path: another program is using the clipboard. Please try again.", _
+               vbExclamation, "Workbook Tabs"
+    End If
 End Sub
 
 Private Sub OpenFolder(ByVal idx As Long)
@@ -509,15 +573,20 @@ Private Sub OpenFolder(ByVal idx As Long)
     If idx < 0 Then Exit Sub
     fn = g_Tabs(idx).FullName
     If IsWebPath(fn) Or InStr(fn, "\") = 0 Then Exit Sub
-    Shell "explorer.exe /select,""" & fn & """", vbNormalFocus
+    If Not ShowInExplorer(fn) Then
+        MsgBox "Could not open the folder of" & vbCrLf & fn, vbExclamation, "Workbook Tabs"
+    End If
 End Sub
 
 Private Sub SetTabColor(ByVal idx As Long, ByVal color As Long)
+    Dim i As Long, fn As String
     If idx < 0 Then Exit Sub
-    g_Tabs(idx).Color = color
-    If InStr(g_Tabs(idx).FullName, "\") > 0 Or IsWebPath(g_Tabs(idx).FullName) Then
-        StoreTabColor g_Tabs(idx).FullName, color
-    End If
+    fn = g_Tabs(idx).FullName
+    ' Each window of the workbook has its own tab; colour them all.
+    For i = 0 To g_TabCount - 1
+        If g_Tabs(i).FullName = fn Then g_Tabs(i).Color = color
+    Next i
+    If InStr(fn, "\") > 0 Or IsWebPath(fn) Then StoreTabColor fn, color
     g_Bar.PaintAll
 End Sub
 
@@ -591,7 +660,7 @@ Private Function AddItem(ByVal parent As Object, ByVal cap As String, ByVal cmd 
     Set c = parent.Controls.Add(Type:=msoControlButton, Temporary:=True)
     c.Caption = cap
     c.Parameter = cmd
-    c.OnAction = "'" & ThisWorkbook.Name & "'!OT_MenuClick"
+    c.OnAction = MacroRef("OT_MenuClick")
     If faceId > 0 Then c.faceId = faceId
     If beginGroup Then c.beginGroup = True
     c.enabled = enabled

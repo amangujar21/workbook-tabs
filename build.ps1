@@ -14,11 +14,15 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$OutFile = (Join-Path $PSScriptRoot 'dist\WorkbookTabs.xlam'),
-    [string]$SourceDir = (Join-Path $PSScriptRoot 'src'),
+    [string]$OutFile,
+    [string]$SourceDir,
     [switch]$SkipCompile
 )
 $ErrorActionPreference = 'Stop'
+# Defaults are set here: in Windows PowerShell 5.1, $PSScriptRoot is empty in
+# the param() defaults of a [CmdletBinding()] script run with "powershell -File".
+if (-not $OutFile) { $OutFile = Join-Path $PSScriptRoot 'dist\WorkbookTabs.xlam' }
+if (-not $SourceDir) { $SourceDir = Join-Path $PSScriptRoot 'src' }
 $src = $SourceDir
 $tmp = Join-Path $PSScriptRoot 'build\tmp'
 $tools = Join-Path $PSScriptRoot 'tools\Win32Tools.ps1'
@@ -149,8 +153,8 @@ finally {
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()
 }
 
-# Add the ribbon (customUI14.xml) to the package, and drop the author name
-# Excel writes into the file properties.
+# Add the ribbon (customUI14.xml) to the package, and drop the author and
+# company names Excel writes into the file properties.
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 function Get-ZipText($zip, [string]$name) {
     $r = New-Object IO.StreamReader($zip.GetEntry($name).Open())
@@ -172,6 +176,10 @@ try {
     $core = Get-ZipText $zip 'docProps/core.xml'
     $core = $core -replace '<dc:creator>[^<]*</dc:creator>', '' -replace '<cp:lastModifiedBy>[^<]*</cp:lastModifiedBy>', ''
     Set-ZipText $zip 'docProps/core.xml' $core
+
+    $app = Get-ZipText $zip 'docProps/app.xml'
+    $app = $app -replace '<Company>[^<]*</Company>', '<Company></Company>' -replace '<Manager>[^<]*</Manager>', ''
+    Set-ZipText $zip 'docProps/app.xml' $app
 }
 finally { $zip.Dispose() }
 
