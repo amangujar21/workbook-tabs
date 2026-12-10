@@ -7,7 +7,12 @@ Attribute VB_Name = "modOTHost"
 ' shrink XLDESK by the height of the bar and place the bar (a borderless
 ' UserForm turned into a child window) in the gap. Excel puts XLDESK back
 ' whenever it re-lays out the window (resize, ribbon collapse, formula bar
-' toggle...), so a 150 ms timer checks the rectangle and makes room again.
+' toggle...), so Excel events and an Application.OnTime heartbeat check the
+' rectangle and make room again.
+'
+' No Win32 SetTimer / AddressOf callback is used: calling into VBA from a
+' native Windows callback crashes Excel (VBE7.DLL) whenever any workbook enters
+' break mode, hits an error under Break on All Errors, or resets VBA.
 '
 ' The bar only ever lives in the active workbook window. When it is not
 ' needed it is parked inside a hidden window of our own, so closing an Excel
@@ -17,8 +22,7 @@ Option Explicit
 Option Private Module
 
 Private Const BAR_HEIGHT_PT As Double = 19.5
-Private Const TIMER_ID As Long = 7311
-Private Const TIMER_MS As Long = 150
+Private Const BEAT_SECONDS As Long = 1
 
 Public g_BarHwnd As LongPtr          ' the tab bar window (UserForm)
 Public g_HostHwnd As LongPtr         ' XLMAIN window showing the bar, 0 = parked
@@ -31,7 +35,8 @@ Private m_BandAtBottom As Boolean
 Private m_LastBarW As Long
 Private m_LastFg As LongPtr
 Private m_InTick As Boolean
-Private m_TimerOn As Boolean
+Private m_BeatOn As Boolean
+Private m_BeatAt As Date
 
 ' The bar's caption while it is still a top-level window. It includes the
 ' process ID, so another Excel instance starting at the same moment cannot
@@ -55,63 +60,55 @@ Public Function HostInit() As Boolean
     m_BandPx = 0
     m_LastBarW = 0
     m_LastFg = 0
-    m_TimerOn = False
-    If Not DebuggerRisk() Then StartTimer
+    m_BeatOn = False
     HostInit = True
 End Function
 
-' Stop the timer and give the grid its space back. Call before unloading the bar.
-Public Sub HostStop()
-    StopTimer
+' Stop the heartbeat and give the grid its space back. Call before unloading the bar.
+Public Sub HostStop(Optional ByVal unschedule As Boolean = True)
+    StopHeartbeat unschedule
     HostPark
 End Sub
 
 '------------------------------------------------------------------------------
-' The window timer and VBA break mode
-'
-' If a SetTimer callback fires while VBA is in break mode - in ANY open
-' workbook or add-in, e.g. the user debugging their own macro - Excel crashes.
-' No check inside the callback can prevent that. So the timer is stopped
-' while a break is likely: when the VBA editor is visible, or a dialog box is
-' active (an unhandled error shows its End/Debug box before break mode
-' starts). Excel events and a deferred refresh start it again once that is
-' over (HostWake).
-' A Stop statement or breakpoint hit while the editor is hidden is not
-' covered.
+' Heartbeat (Application.OnTime - never fires in break mode or Protected View)
 '------------------------------------------------------------------------------
-Private Sub StartTimer()
-    If m_TimerOn Or g_BarHwnd = 0 Then Exit Sub
-    ' The timer belongs to the bar window, so it dies with the bar.
-    m_TimerOn = (apiSetTimer(g_BarHwnd, TIMER_ID, TIMER_MS, AddressOf OT_TimerProc) <> 0)
-End Sub
-
-Private Sub StopTimer()
-    If m_TimerOn And g_BarHwnd <> 0 Then apiKillTimer g_BarHwnd, TIMER_ID
-    m_TimerOn = False
-End Sub
-
-Private Function DebuggerRisk() As Boolean
-    Dim h As LongPtr
-    Do
-        h = apiFindWindowEx(0, h, "wndclass_desked_gsk", vbNullString)   ' VBA editor
-        If h = 0 Then Exit Do
-        If IsOwnProcess(h) Then
-            If apiIsWindowVisible(h) <> 0 Then DebuggerRisk = True: Exit Function
-            Exit Do
-        End If
-    Loop
-    DebuggerRisk = (ClassNameOf(apiGetActiveWindow()) = "#32770")
-End Function
-
-' Called from Excel events and deferred calls, never from the timer. Starts
-' the timer again when it is safe; until then does the timer's work.
-Public Sub HostWake()
-    If m_TimerOn Or g_BarHwnd = 0 Or g_ShuttingDown Then Exit Sub
-    If DebuggerRisk() Then
-        HostPoll
-    Else
-        StartTimer
+Public Sub StartHeartbeat()
+    If g_BarHwnd = 0 Or g_HostHwnd = 0 Or g_ShuttingDown Then Exit Sub
+    If m_BeatOn Then
+        ' If Excel dropped a pending OnTime (e.g. after VBE Reset in another
+        ' workbook), recover once the scheduled time has clearly passed.
+        If Now < m_BeatAt + TimeSerial(0, 0, 2) Then Exit Sub
+        m_BeatOn = False
     End If
+    If Not CanUseAppSchedule() Then Exit Sub
+    On Error Resume Next
+    m_BeatAt = Now + TimeSerial(0, 0, BEAT_SECONDS)
+    Application.OnTime m_BeatAt, MacroRef("OT_Heartbeat")
+    m_BeatOn = (Err.Number = 0)
+End Sub
+
+Public Sub StopHeartbeat(Optional ByVal unschedule As Boolean = True)
+    If m_BeatOn And unschedule Then
+        If CanUseAppSchedule() Then
+            On Error Resume Next
+            Application.OnTime m_BeatAt, MacroRef("OT_Heartbeat"), , False
+        End If
+    End If
+    m_BeatOn = False
+End Sub
+
+' Runs from Application.OnTime (OT_Heartbeat) once per second while a workbook
+' window hosts the bar.
+Public Sub HostHeartbeat()
+    m_BeatOn = False
+    If g_ShuttingDown Or g_BarHwnd = 0 Then Exit Sub
+    If Not Application.ActiveProtectedViewWindow Is Nothing Then
+        HostPark
+        Exit Sub
+    End If
+    HostPoll
+    If g_HostHwnd <> 0 And Not g_ShuttingDown Then StartHeartbeat
 End Sub
 
 ' Call after the bar has been unloaded.
@@ -234,22 +231,9 @@ Public Function HostLayout(Optional ByVal force As Boolean) As Boolean
     End If
 End Function
 
-' Runs every TIMER_MS.
-Public Sub HostTick()
-    If DebuggerRisk() Then
-        StopTimer                   ' see "The window timer and VBA break mode"
-        ' Excel runs this once VBA is idle again (never in break mode). It
-        ' lays the bar out and restarts the timer if it is safe by then -
-        ' e.g. after End in an error box, when no other event may follow.
-        RequestRefresh
-    Else
-        HostPoll
-    End If
-End Sub
-
-' Only cheap window checks here; anything that touches the Excel object model
-' is queued with Application.OnTime instead.
-Private Sub HostPoll()
+' Periodic window checks (layout after ribbon/formula-bar changes, hover clear,
+' focus release, and any window switch Excel raised no event for).
+Public Sub HostPoll()
     Dim fg As LongPtr
     If m_InTick Then Exit Sub
     m_InTick = True
@@ -279,12 +263,12 @@ Private Sub HostPoll()
         End If
     End If
 
-    ' Catch window switches that Excel raised no event for.
+    ' Catch window switches that Excel raised no event for (skip Protected View).
     fg = apiGetForegroundWindow()
     If fg <> m_LastFg Then
         m_LastFg = fg
         If fg <> g_HostHwnd Then
-            If IsOwnExcelMain(fg) Then RequestRefresh
+            If IsOwnExcelMain(fg) And Application.ActiveProtectedViewWindow Is Nothing Then RequestRefresh
         End If
     End If
 Done:
@@ -352,6 +336,7 @@ End Sub
 ' Put keyboard focus back on the grid of the active workbook window.
 Public Sub FocusGrid()
     Dim h As LongPtr, d As LongPtr, g As LongPtr
+    If Not Application.ActiveProtectedViewWindow Is Nothing Then Exit Sub
     If Application.ActiveWindow Is Nothing Then Exit Sub
     h = Application.ActiveWindow.hwnd
     If h = 0 Then Exit Sub

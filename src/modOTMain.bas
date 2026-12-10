@@ -12,12 +12,14 @@ Public Const OT_BAR_CAPTION As String = "WorkbookTabsBar{5D1C7A3E}"
 
 Public g_Bar As frmOTBar
 Public g_ShuttingDown As Boolean
+Public g_InShutdown As Boolean
 
 Private m_AppEvents As clsOTAppEvents
 Private m_Ribbon As IRibbonUI
 Private m_Uninstalling As Boolean
 Private m_ReviveScheduled As Boolean
 Private m_Started As Boolean
+Private m_KeysApplied As Boolean
 
 '==============================================================================
 ' Start-up / shut-down (called from ThisWorkbook)
@@ -26,11 +28,12 @@ Public Sub OT_Startup()
     On Error GoTo Fail
     m_Started = True
     g_ShuttingDown = False
+    m_KeysApplied = False
     LoadOptions
     LoadPalette
     Set m_AppEvents = New clsOTAppEvents
     Set m_AppEvents.App = Application
-    If g_Opt.ShowBar Then BarCreate
+    If g_Opt.ShowBar And Application.ActiveProtectedViewWindow Is Nothing Then BarCreate
     ApplyKeys
     RequestRefresh
     Exit Sub
@@ -41,16 +44,19 @@ End Sub
 Public Sub OT_Uninstall()
     ' Unticked in File > Options > Add-ins; Workbook_BeforeClose follows.
     m_Uninstalling = True
+    StopHeartbeat True
     CancelScheduled True
 End Sub
 
 Public Sub OT_Shutdown()
     g_ShuttingDown = True
+    g_InShutdown = True
     On Error Resume Next
     CancelScheduled False
     ApplyKeys
     BarDestroy
     DeleteMenus
+    g_InShutdown = False
     ' The application events stay connected (they go when the add-in closes).
     ' Excel runs Workbook_BeforeClose before asking "Save changes?", so if
     ' you press Cancel there, Excel and this add-in stay open. The next
@@ -61,6 +67,7 @@ Public Sub ReviveSoon()
     ' OnTime, so nothing restarts while Excel is still closing things: if
     ' Excel is quitting, it drops the call.
     If m_ReviveScheduled Or m_Uninstalling Or Not g_ShuttingDown Then Exit Sub
+    If Not Application.ActiveProtectedViewWindow Is Nothing Then Exit Sub
     On Error Resume Next
     Application.OnTime Now, MacroRef("OT_Revive")
     m_ReviveScheduled = (Err.Number = 0)
@@ -135,7 +142,6 @@ Public Sub SetBarVisible(ByVal visible As Boolean)
         BarDestroy
     End If
     ApplyKeys
-    If Not m_Ribbon Is Nothing Then m_Ribbon.InvalidateControl "otToggle"
 End Sub
 
 ' Re-apply everything after the options dialog.
@@ -161,19 +167,19 @@ Public Sub OT_ReloadOptions()
 End Sub
 
 '==============================================================================
-' Timer (SetTimer callback - must stay in a standard module)
-'==============================================================================
-Public Sub OT_TimerProc(ByVal hwnd As LongPtr, ByVal uMsg As Long, ByVal idEvent As LongPtr, ByVal dwTime As Long)
-    On Error Resume Next
-    If g_ShuttingDown Then Exit Sub
-    HostTick
-End Sub
-
-'==============================================================================
 ' Application.OnTime targets
 '==============================================================================
-' Excel only runs these when it is idle, so if they run after OT_Shutdown,
-' Excel did not quit after all: start again (see ReviveSoon).
+' Excel only runs these when it is idle (never in break mode or Protected View).
+' If one runs after OT_Shutdown, Excel did not quit after all: start again.
+Public Sub OT_Heartbeat()
+    On Error Resume Next
+    If g_ShuttingDown Then
+        OT_Revive
+    ElseIf Running() Then
+        HostHeartbeat
+    End If
+End Sub
+
 Public Sub OT_DeferredRefresh()
     On Error Resume Next
     If g_ShuttingDown Then
@@ -195,8 +201,14 @@ End Sub
 '==============================================================================
 ' Keyboard shortcuts
 '==============================================================================
+Public Sub EnsureKeysApplied()
+    If Not m_KeysApplied And Not g_ShuttingDown Then ApplyKeys
+End Sub
+
 Public Sub ApplyKeys()
     Dim i As Long, keysOn As Boolean
+    ' OnKey raises error 1004 while a Protected View window is active.
+    If Not Application.ActiveProtectedViewWindow Is Nothing Then Exit Sub
     On Error Resume Next
     keysOn = (Not g_ShuttingDown) And g_Opt.ShowBar
     If keysOn And g_Opt.CtrlTab Then
@@ -213,6 +225,7 @@ Public Sub ApplyKeys()
             Application.OnKey "%" & i
         End If
     Next i
+    m_KeysApplied = (Err.Number = 0) And (Not g_ShuttingDown)
 End Sub
 
 Public Sub OT_NextTab()
@@ -245,9 +258,9 @@ Public Sub OT_GoTab9(): GoTabKey 9: End Sub
 '==============================================================================
 Public Sub OT_MenuClick()
     Dim cmd As String
-    On Error Resume Next
-    cmd = Application.CommandBars.ActionControl.Parameter
-    On Error GoTo 0
+    If Not Application.CommandBars.ActionControl Is Nothing Then
+        cmd = Application.CommandBars.ActionControl.Parameter
+    End If
     If Len(cmd) > 0 And Running() Then RunCommand cmd, g_MenuHwnd
 End Sub
 
@@ -265,19 +278,14 @@ Public Sub OT_RibbonLoad(ribbon As IRibbonUI)
     Set m_Ribbon = ribbon
 End Sub
 
-Public Sub OT_RibbonPressed(control As IRibbonControl, ByRef returnedVal)
-    If Not m_Started Then LoadOptions      ' asked before start-up or after a reset
-    returnedVal = g_Opt.ShowBar
-End Sub
-
-Public Sub OT_RibbonToggle(control As IRibbonControl, pressed As Boolean)
-    On Error Resume Next
-    If Running() Then SetBarVisible pressed
-End Sub
-
+' Start and Stop are always enabled. Greying one out by state would need
+' m_Ribbon.InvalidateControl, and m_Ribbon is lost when this project is reset,
+' which could leave Start greyed out while the bar is off.
 Public Sub OT_RibbonButton(control As IRibbonControl)
     If Not Running() Then Exit Sub
     Select Case control.ID
+        Case "otStart":    RunCommand "showbar", 0
+        Case "otStop":     RunCommand "hidebar", 0
         Case "otNew":      RunCommand "new", 0
         Case "otSaveAll":  RunCommand "saveall", 0
         Case "otCloseAll": RunCommand "closeall", 0

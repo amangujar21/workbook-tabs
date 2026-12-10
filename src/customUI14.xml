@@ -3,9 +3,12 @@
     <tabs>
       <tab idMso="TabView">
         <group id="otGroup" label="Workbook Tabs">
-          <toggleButton id="otToggle" label="Tab Bar" size="large" imageMso="WindowSwitchWindowsMenuExcel"
-                        getPressed="OT_RibbonPressed" onAction="OT_RibbonToggle"
-                        screentip="Tab Bar" supertip="Show or hide the workbook tabs above the sheet."/>
+          <button id="otStart" label="Start" size="large" imageMso="MacroPlay" onAction="OT_RibbonButton"
+                  screentip="Start Workbook Tabs"
+                  supertip="Show the tab bar and turn on its keyboard shortcuts. It stays on the next time Excel starts."/>
+          <button id="otStop" label="Stop" size="large" imageMso="CancelRequest" onAction="OT_RibbonButton"
+                  screentip="Stop Workbook Tabs"
+                  supertip="Remove the tab bar and turn off its keyboard shortcuts. It stays off the next time Excel starts. The add-in stays loaded, so you can start it again here."/>
           <button id="otSaveAll" label="Save All" imageMso="FileSave" onAction="OT_RibbonButton"
                   screentip="Save All" supertip="Save every open workbook that has unsaved changes."/>
           <button id="otCloseAll" label="Close All" imageMso="FileClose" onAction="OT_RibbonButton"

@@ -463,7 +463,7 @@ Public Sub TickHover()
         ' buttons, which are swapped for left-handed mice.)
         If apiGetAsyncKeyState(&H1) >= 0 And apiGetAsyncKeyState(&H2) >= 0 Then
             m_StaleTicks = m_StaleTicks + 1
-            If m_StaleTicks >= 2 Then CancelPress
+            If m_StaleTicks >= 1 Then CancelPress
         Else
             m_StaleTicks = 0
         End If
@@ -543,10 +543,12 @@ Public Sub TabMouseUp(ByVal idx As Long, ByVal Button As Integer, ByVal x As Sin
             FocusGrid
         ElseIf downIdx = idx Then
             If m_DownGlyph Then
-                If onGlyph Then QueueCommand "close", h
+                If onGlyph Then QueueCommand "close", h Else ReleaseFocusFromBar
             Else
                 QueueCommand "activate", h
             End If
+        Else
+            ReleaseFocusFromBar
         End If
     Case 4
         ' Like a browser: only when pressed and released on the same tab.
@@ -604,6 +606,8 @@ Private Sub UserForm_MouseUp(ByVal Button As Integer, ByVal Shift As Integer, By
         TabMouseUp m_DownIdx, 1, X, False
     ElseIf Button = 2 Then
         ShowBarMenu
+    Else
+        ReleaseFocusFromBar
     End If
 End Sub
 

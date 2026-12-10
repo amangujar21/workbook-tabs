@@ -28,7 +28,8 @@ cannot run.
    sign the VBA project with your company's code-signing certificate (VBA editor >
    **Tools > Digital Signature**). Or you can put the file in a Trusted Location.
 
-To remove it, untick **Workbook Tabs** in the same dialog.
+To remove it, untick **Workbook Tabs** in the same dialog. To only switch the
+tab bar off, use **View > Workbook Tabs > Stop** (see below).
 
 ## Using it
 
@@ -48,8 +49,11 @@ To remove it, untick **Workbook Tabs** in the same dialog.
 A dot on a tab means the workbook has unsaved changes. Hover over a tab to see
 the full path. Tab colours are remembered per file.
 
-**View > Workbook Tabs** on the ribbon has: **Tab Bar** (show or hide), **Save All**,
-**Close All** and **Options**.
+**View > Workbook Tabs** on the ribbon has: **Start**, **Stop**, **Save All**,
+**Close All** and **Options**. **Stop** removes the tab bar and turns off its
+keyboard shortcuts, and it stays off the next time Excel starts. The add-in stays
+loaded, so **Start** brings the bar back. (**Hide Tab Bar** on the bar's
+right-click menu does the same as **Stop**.)
 
 ### Options
 
@@ -89,15 +93,10 @@ Options are stored per user in the registry under
 
 ### If you write VBA macros
 
-The bar uses a Windows timer that calls into VBA. Excel crashes if such a timer
-fires while VBA is paused in break mode, in *any* workbook. So the timer stops
-whenever the VBA editor is open or a VBA error message (with its **Debug**
-button) is showing, and starts again once they are gone. While it is stopped,
-the bar updates only when you click or switch windows.
-
-One case is not covered: a `Stop` statement or a breakpoint reached while the
-VBA editor is closed. Open the editor (Alt+F11) before you run code you are
-debugging, or hide the tab bar (**View > Tab Bar**).
+The add-in uses Excel's own `Application.OnTime` scheduler rather than a
+Win32 `SetTimer` callback, so pausing in VBA break mode (`Stop`, breakpoints,
+or unhandled errors in any workbook) will not crash Excel. While VBA is paused
+the bar simply waits until execution resumes.
 
 ## How it works
 
@@ -105,8 +104,8 @@ From Excel 2013 on, every workbook window is its own top-level window. Its grid
 area is a child window called `XLDESK`. The add-in shrinks `XLDESK` by the bar's
 height and places the bar in the gap. The bar is a borderless UserForm turned
 into a child window. Excel restores `XLDESK` whenever it re-lays out the window
-(resize, ribbon collapse, formula bar toggle). A 150 ms Windows timer notices
-this and makes room again.
+(resize, ribbon collapse, formula bar toggle). Window events and a 1-second
+`Application.OnTime` heartbeat notice this and make room again.
 
 The bar only lives in the active window. It moves when you switch, and it waits
 in a hidden window of its own when no workbook is open. That way closing an
@@ -149,11 +148,9 @@ script:
 
 ### Notes for editing the code
 
-- **Hide the tab bar (View > Tab Bar) before editing or debugging this add-in
-  in the VBA editor.** The bar's timer calls into VBA every 150 ms. It stops
-  while the editor is visible (see *If you write VBA macros*), but editing the
-  code still resets the add-in. Keep `modOTHost.DebuggerRisk` and the timer
-  callback free of anything that could stop in the debugger.
+- **Stop the tab bar (View > Workbook Tabs > Stop) before editing this add-in
+  in the VBA editor.** Editing the add-in's code resets its VBA state; the bar
+  recovers automatically on the next event or ribbon/shortcut action.
 - Normal operation must not raise errors, not even handled ones. With the VBA
   editor set to *Break on All Errors*, every handled error would stop in the
   debugger. Check for a condition instead of catching the error.

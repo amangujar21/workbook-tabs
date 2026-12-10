@@ -72,8 +72,6 @@ Public Declare PtrSafe Function apiShowWindow Lib "user32" Alias "ShowWindow" (B
 Public Declare PtrSafe Function apiGetForegroundWindow Lib "user32" Alias "GetForegroundWindow" () As LongPtr
 Public Declare PtrSafe Function apiGetWindowThreadProcessId Lib "user32" Alias "GetWindowThreadProcessId" (ByVal hwnd As LongPtr, lpdwProcessId As Long) As Long
 Public Declare PtrSafe Function apiGetCurrentProcessId Lib "kernel32" Alias "GetCurrentProcessId" () As Long
-Public Declare PtrSafe Function apiSetTimer Lib "user32" Alias "SetTimer" (ByVal hwnd As LongPtr, ByVal nIDEvent As LongPtr, ByVal uElapse As Long, ByVal lpTimerFunc As LongPtr) As LongPtr
-Public Declare PtrSafe Function apiKillTimer Lib "user32" Alias "KillTimer" (ByVal hwnd As LongPtr, ByVal nIDEvent As LongPtr) As Long
 Public Declare PtrSafe Function apiCreateWindowEx Lib "user32" Alias "CreateWindowExA" (ByVal dwExStyle As Long, ByVal lpClassName As String, ByVal lpWindowName As String, ByVal dwStyle As Long, ByVal X As Long, ByVal Y As Long, ByVal nWidth As Long, ByVal nHeight As Long, ByVal hWndParent As LongPtr, ByVal hMenu As LongPtr, ByVal hInstance As LongPtr, ByVal lpParam As LongPtr) As LongPtr
 Public Declare PtrSafe Function apiDestroyWindow Lib "user32" Alias "DestroyWindow" (ByVal hwnd As LongPtr) As Long
 Public Declare PtrSafe Function apiGetCursorPos Lib "user32" Alias "GetCursorPos" (lpPoint As OT_POINT) As Long

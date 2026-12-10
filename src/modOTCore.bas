@@ -32,8 +32,13 @@ Private m_QueueAt As Date
 Private m_Popup As CommandBar       ' our right-click menu, rebuilt each time
 
 ' NOTE: normal operation must not raise errors. With the VBA editor set to
-' "Break on All Errors", even handled errors stop the code in the debugger,
-' and break mode while the window timer runs can take Excel down.
+' "Break on All Errors", even handled errors stop the code in the debugger.
+
+' True when Application.OnTime / Application.OnKey are allowed. Excel raises
+' error 1004 for both while a Protected View window is active.
+Public Function CanUseAppSchedule() As Boolean
+    CanUseAppSchedule = (Application.ActiveProtectedViewWindow Is Nothing)
+End Function
 
 '==============================================================================
 ' Building the tab list
@@ -46,10 +51,18 @@ Public Sub RefreshTabs()
     Dim i As Long, j As Long, k As Long, activeH As LongPtr
 
     If m_InRefresh Or g_ShuttingDown Then Exit Sub
+    If Not Application.ActiveProtectedViewWindow Is Nothing Then
+        HostPark
+        StopHeartbeat False
+        Exit Sub
+    End If
+    If g_Bar Is Nothing Then
+        If g_Opt.ShowBar Then BarCreate
+    End If
     If g_Bar Is Nothing Then Exit Sub
     If BarIsDead() Then RecoverBar
     If g_Bar Is Nothing Then Exit Sub
-    HostWake
+    EnsureKeysApplied
     m_InRefresh = True
     On Error GoTo Done
 
@@ -111,8 +124,10 @@ Public Sub RefreshTabs()
     If g_ActiveIdx >= 0 Then
         HostAttach activeH
         If BarHasFocus() Then ReleaseFocusFromBar
+        StartHeartbeat
     Else
         HostPark
+        StopHeartbeat True
     End If
     g_Bar.Render
 Done:
@@ -202,7 +217,7 @@ Public Sub CheckDirty(ByVal wb As Object)
     Dim i As Long, d As Boolean, fn As String, changed As Boolean
     If g_Bar Is Nothing Then Exit Sub
     If BarIsDead() Then RequestRefresh: Exit Sub
-    HostWake
+    StartHeartbeat
     If g_TabCount = 0 Or wb Is Nothing Then Exit Sub
     d = Not wb.Saved
     fn = wb.FullName
@@ -229,6 +244,7 @@ End Function
 
 Public Sub RequestRefresh()
     If m_RefreshPending Or g_ShuttingDown Then Exit Sub
+    If Not CanUseAppSchedule() Then Exit Sub
     On Error Resume Next
     m_RefreshAt = Now
     Application.OnTime m_RefreshAt, MacroRef("OT_DeferredRefresh")
@@ -241,6 +257,7 @@ Public Sub DeferredRefreshRun()
 End Sub
 
 Public Sub QueueCommand(ByVal cmd As String, ByVal h As LongPtr)
+    If g_ShuttingDown Or Not CanUseAppSchedule() Then Exit Sub
     If m_Queue Is Nothing Then Set m_Queue = New Collection
     If Not m_QueueScheduled Then
         On Error Resume Next
@@ -321,6 +338,7 @@ Public Sub RunCommand(ByVal cmd As String, ByVal h As LongPtr)
         Case "new":         Application.Workbooks.Add
         Case "open":        Application.Dialogs(xlDialogOpen).Show
         Case "options":     ShowOptions
+        Case "showbar":     SetBarVisible True
         Case "hidebar":     SetBarVisible False
         Case "move":        MoveTab idx, CLng(arg)
     End Select
@@ -333,6 +351,7 @@ End Sub
 
 Public Sub ActivateTab(ByVal idx As Long)
     Dim wn As Object, target As LongPtr, src As LongPtr
+    If Not Application.ActiveProtectedViewWindow Is Nothing Then Exit Sub
     If idx < 0 Or idx >= g_TabCount Then Exit Sub
     target = g_Tabs(idx).hwnd
     Set wn = WindowOf(target)
@@ -619,7 +638,11 @@ End Sub
 '==============================================================================
 Public Sub OnWindowActivate(ByVal wn As Object)
     Dim h As LongPtr
-    If g_Bar Is Nothing Or m_Batch Then Exit Sub
+    If m_Batch Then Exit Sub
+    If g_Bar Is Nothing Then
+        If g_Opt.ShowBar Then RefreshTabs
+        Exit Sub
+    End If
     h = wn.hwnd
     ' A window we have never seen is a new tab: open it where the last one was.
     If IndexOfHwnd(h) < 0 And g_Opt.KeepPlacement Then MatchPlacement g_LastHostHwnd, h
@@ -638,6 +661,17 @@ Public Sub OnWorkbookBeforeClose(ByVal wb As Object)
         If wn.hwnd = g_HostHwnd Then HostPark
     Next wn
     RequestRefresh          ' drops the tab, or brings the bar back if the close was cancelled
+End Sub
+
+Public Sub OnProtectedViewActivate()
+    If g_Bar Is Nothing Then Exit Sub
+    HostPark
+    StopHeartbeat False
+End Sub
+
+Public Sub OnProtectedViewLeave()
+    If g_ShuttingDown Or Not g_Opt.ShowBar Then Exit Sub
+    RequestRefresh
 End Sub
 
 '==============================================================================
