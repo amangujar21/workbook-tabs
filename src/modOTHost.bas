@@ -7,7 +7,12 @@ Attribute VB_Name = "modOTHost"
 ' shrink XLDESK by the height of the bar and place the bar (a borderless
 ' UserForm turned into a child window) in the gap. Excel puts XLDESK back
 ' whenever it re-lays out the window (resize, ribbon collapse, formula bar
-' toggle...), so a 150 ms timer checks the rectangle and makes room again.
+' toggle...), so Excel events and an Application.OnTime heartbeat check the
+' rectangle and make room again.
+'
+' No Win32 SetTimer / AddressOf callback is used: calling into VBA from a
+' native Windows callback crashes Excel (VBE7.DLL) whenever any workbook enters
+' break mode, hits an error under Break on All Errors, or resets VBA.
 '
 ' The bar only ever lives in the active workbook window. When it is not
 ' needed it is parked inside a hidden window of our own, so closing an Excel
@@ -17,8 +22,7 @@ Option Explicit
 Option Private Module
 
 Private Const BAR_HEIGHT_PT As Double = 19.5
-Private Const TIMER_ID As Long = 7311
-Private Const TIMER_MS As Long = 150
+Private Const BEAT_SECONDS As Long = 1
 
 Public g_BarHwnd As LongPtr          ' the tab bar window (UserForm)
 Public g_HostHwnd As LongPtr         ' XLMAIN window showing the bar, 0 = parked
@@ -31,9 +35,19 @@ Private m_BandAtBottom As Boolean
 Private m_LastBarW As Long
 Private m_LastFg As LongPtr
 Private m_InTick As Boolean
+Private m_BeatOn As Boolean
+Private m_BeatAt As Date
 
-Public Function HostInit(ByVal barCaption As String) As Boolean
-    g_BarHwnd = apiFindWindow("ThunderDFrame", barCaption)
+' The bar's caption while it is still a top-level window. It includes the
+' process ID, so another Excel instance starting at the same moment cannot
+' pick up our form.
+Public Function BarCaption() As String
+    BarCaption = OT_BAR_CAPTION & "#" & CStr(apiGetCurrentProcessId())
+End Function
+
+Public Function HostInit() As Boolean
+    InitWin32
+    g_BarHwnd = apiFindWindow("ThunderDFrame", BarCaption())
     If g_BarHwnd = 0 Then Exit Function
     If m_ParkHwnd = 0 Then
         m_ParkHwnd = apiCreateWindowEx(0, "STATIC", "WorkbookTabsParking", WS_POPUP, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -46,15 +60,55 @@ Public Function HostInit(ByVal barCaption As String) As Boolean
     m_BandPx = 0
     m_LastBarW = 0
     m_LastFg = 0
-    ' The timer belongs to the bar window, so it dies with the bar.
-    apiSetTimer g_BarHwnd, TIMER_ID, TIMER_MS, AddressOf OT_TimerProc
+    m_BeatOn = False
     HostInit = True
 End Function
 
-' Stop the timer and give the grid its space back. Call before unloading the bar.
-Public Sub HostStop()
-    If g_BarHwnd <> 0 Then apiKillTimer g_BarHwnd, TIMER_ID
+' Stop the heartbeat and give the grid its space back. Call before unloading the bar.
+Public Sub HostStop(Optional ByVal unschedule As Boolean = True)
+    StopHeartbeat unschedule
     HostPark
+End Sub
+
+'------------------------------------------------------------------------------
+' Heartbeat (Application.OnTime - never fires in break mode or Protected View)
+'------------------------------------------------------------------------------
+Public Sub StartHeartbeat()
+    If g_BarHwnd = 0 Or g_HostHwnd = 0 Or g_ShuttingDown Then Exit Sub
+    If m_BeatOn Then
+        ' If Excel dropped a pending OnTime (e.g. after VBE Reset in another
+        ' workbook), recover once the scheduled time has clearly passed.
+        If Now < m_BeatAt + TimeSerial(0, 0, 2) Then Exit Sub
+        m_BeatOn = False
+    End If
+    If Not CanUseAppSchedule() Then Exit Sub
+    On Error Resume Next
+    m_BeatAt = Now + TimeSerial(0, 0, BEAT_SECONDS)
+    Application.OnTime m_BeatAt, MacroRef("OT_Heartbeat")
+    m_BeatOn = (Err.Number = 0)
+End Sub
+
+Public Sub StopHeartbeat(Optional ByVal unschedule As Boolean = True)
+    If m_BeatOn And unschedule Then
+        If CanUseAppSchedule() Then
+            On Error Resume Next
+            Application.OnTime m_BeatAt, MacroRef("OT_Heartbeat"), , False
+        End If
+    End If
+    m_BeatOn = False
+End Sub
+
+' Runs from Application.OnTime (OT_Heartbeat) once per second while a workbook
+' window hosts the bar.
+Public Sub HostHeartbeat()
+    m_BeatOn = False
+    If g_ShuttingDown Or g_BarHwnd = 0 Then Exit Sub
+    If Not Application.ActiveProtectedViewWindow Is Nothing Then
+        HostPark
+        Exit Sub
+    End If
+    HostPoll
+    If g_HostHwnd <> 0 And Not g_ShuttingDown Then StartHeartbeat
 End Sub
 
 ' Call after the bar has been unloaded.
@@ -150,7 +204,9 @@ Public Function HostLayout(Optional ByVal force As Boolean) As Boolean
 
     bandPx = CLng(BAR_HEIGHT_PT * WindowDpi(g_HostHwnd) / 72#)
     barW = r.Right - r.Left
-    If barW < 60 Or (r.Bottom - r.Top) < bandPx * 3 Then
+    ' About 80 points wide at the least, at any DPI, so the bar always has room
+    ' for one tab and its buttons.
+    If barW < bandPx * 4 Or (r.Bottom - r.Top) < bandPx * 3 Then
         ' Window too small (or minimised): no bar, leave the grid alone.
         apiShowWindow g_BarHwnd, SW_HIDE
         m_BandPx = 0
@@ -175,9 +231,9 @@ Public Function HostLayout(Optional ByVal force As Boolean) As Boolean
     End If
 End Function
 
-' Runs every TIMER_MS. Only cheap window checks here; anything that touches
-' the Excel object model is queued with Application.OnTime instead.
-Public Sub HostTick()
+' Periodic window checks (layout after ribbon/formula-bar changes, hover clear,
+' focus release, and any window switch Excel raised no event for).
+Public Sub HostPoll()
     Dim fg As LongPtr
     If m_InTick Then Exit Sub
     m_InTick = True
@@ -207,12 +263,12 @@ Public Sub HostTick()
         End If
     End If
 
-    ' Catch window switches that Excel raised no event for.
+    ' Catch window switches that Excel raised no event for (skip Protected View).
     fg = apiGetForegroundWindow()
     If fg <> m_LastFg Then
         m_LastFg = fg
         If fg <> g_HostHwnd Then
-            If IsOwnExcelMain(fg) Then RequestRefresh
+            If IsOwnExcelMain(fg) And Application.ActiveProtectedViewWindow Is Nothing Then RequestRefresh
         End If
     End If
 Done:
@@ -230,7 +286,7 @@ End Function
 
 ' Move window dst to the same place and state (normal/maximised) as src.
 Public Sub MatchPlacement(ByVal src As LongPtr, ByVal dst As LongPtr)
-    Dim wp As OT_PLACEMENT, cur As OT_PLACEMENT
+    Dim wp As OT_PLACEMENT, cur As OT_PLACEMENT, rs As OT_RECT, rd As OT_RECT
     If src = 0 Or dst = 0 Or src = dst Then Exit Sub
     If apiIsWindow(src) = 0 Or apiIsWindow(dst) = 0 Then Exit Sub
     If apiIsIconic(src) <> 0 Then Exit Sub
@@ -240,12 +296,24 @@ Public Sub MatchPlacement(ByVal src As LongPtr, ByVal dst As LongPtr)
     apiGetWindowPlacement dst, cur
     If wp.ShowCmd = SW_SHOWMAXIMIZED Then
         If cur.ShowCmd = SW_SHOWMAXIMIZED And SameRect(cur.NormalPosition, wp.NormalPosition) Then Exit Sub
-    Else
-        wp.ShowCmd = SW_SHOWNOACTIVATE
-        If cur.ShowCmd = SW_SHOWNORMAL And SameRect(cur.NormalPosition, wp.NormalPosition) Then Exit Sub
+        wp.Flags = 0
+        apiSetWindowPlacement dst, wp
+        Exit Sub
     End If
+
+    ' A window snapped to half the screen (Win+Left/Right) is not where its
+    ' placement says: that holds the size it had before it was snapped. So
+    ' compare and copy the actual window rectangle.
+    apiGetWindowRect src, rs
+    apiGetWindowRect dst, rd
+    If cur.ShowCmd = SW_SHOWNORMAL And SameRect(rs, rd) Then Exit Sub
+    wp.ShowCmd = SW_SHOWNOACTIVATE
     wp.Flags = 0
-    apiSetWindowPlacement dst, wp
+    apiSetWindowPlacement dst, wp                 ' restore dst if it is maximised
+    apiGetWindowRect dst, rd
+    If Not SameRect(rs, rd) Then
+        apiSetWindowPos dst, 0, rs.Left, rs.Top, rs.Right - rs.Left, rs.Bottom - rs.Top, SWP_NOZORDER Or SWP_NOACTIVATE
+    End If
 End Sub
 
 Public Function BarHasFocus() As Boolean
@@ -268,6 +336,7 @@ End Sub
 ' Put keyboard focus back on the grid of the active workbook window.
 Public Sub FocusGrid()
     Dim h As LongPtr, d As LongPtr, g As LongPtr
+    If Not Application.ActiveProtectedViewWindow Is Nothing Then Exit Sub
     If Application.ActiveWindow Is Nothing Then Exit Sub
     h = Application.ActiveWindow.hwnd
     If h = 0 Then Exit Sub

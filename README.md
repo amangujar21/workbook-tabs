@@ -9,7 +9,13 @@ bar). It shows one tab per open workbook window.
 
 ![Tab bar in Excel](docs/tabbar.png)
 
-Requires Excel 2013 or later on Windows (Microsoft 365 included), 32-bit or 64-bit.
+Requires Excel 2013 or later (Microsoft 365 included), 32-bit or 64-bit, on
+Windows 10 or 11. On older Windows the bar's **+**, **x** and **v** buttons show
+as boxes (the Segoe MDL2 Assets font is missing).
+
+The add-in calls Windows API functions to place the bar. Where IT has switched
+on the Microsoft Defender rule *Block Win32 API calls from Office macros*, it
+cannot run.
 
 ## Install
 
@@ -22,7 +28,8 @@ Requires Excel 2013 or later on Windows (Microsoft 365 included), 32-bit or 64-b
    sign the VBA project with your company's code-signing certificate (VBA editor >
    **Tools > Digital Signature**). Or you can put the file in a Trusted Location.
 
-To remove it, untick **Workbook Tabs** in the same dialog.
+To remove it, untick **Workbook Tabs** in the same dialog. To only switch the
+tab bar off, use **View > Workbook Tabs > Stop** (see below).
 
 ## Using it
 
@@ -42,8 +49,11 @@ To remove it, untick **Workbook Tabs** in the same dialog.
 A dot on a tab means the workbook has unsaved changes. Hover over a tab to see
 the full path. Tab colours are remembered per file.
 
-**View > Workbook Tabs** on the ribbon has: **Tab Bar** (show or hide), **Save All**,
-**Close All** and **Options**.
+**View > Workbook Tabs** on the ribbon has: **Start**, **Stop**, **Save All**,
+**Close All** and **Options**. **Stop** removes the tab bar and turns off its
+keyboard shortcuts, and it stays off the next time Excel starts. The add-in stays
+loaded, so **Start** brings the bar back. (**Hide Tab Bar** on the bar's
+right-click menu does the same as **Stop**.)
 
 ### Options
 
@@ -72,11 +82,21 @@ Options are stored per user in the registry under
 - Protected View windows don't get a tab until you enable editing.
 - Rename works for files on your PC or a network drive. It does not work for
   OneDrive/SharePoint files; use Excel's own **File > Rename** for those.
-  Renaming a workbook with unsaved changes saves them first (it asks).
+  Renaming a workbook with unsaved changes saves them first (it asks). Rename
+  saves a new file and deletes the old one, so the file gets a new creation
+  date and the folder's default permissions. It can't change only the upper/lower
+  case of a name.
 - Alt+1...Alt+9 replace Excel's Quick Access Toolbar shortcuts, and Ctrl+Tab
   replaces Excel's own window cycling. You can switch both off in Options.
 - A tab click made while you are typing in a cell takes effect when you finish
   editing (press Enter or Esc).
+
+### If you write VBA macros
+
+The add-in uses Excel's own `Application.OnTime` scheduler rather than a
+Win32 `SetTimer` callback, so pausing in VBA break mode (`Stop`, breakpoints,
+or unhandled errors in any workbook) will not crash Excel. While VBA is paused
+the bar simply waits until execution resumes.
 
 ## How it works
 
@@ -84,8 +104,8 @@ From Excel 2013 on, every workbook window is its own top-level window. Its grid
 area is a child window called `XLDESK`. The add-in shrinks `XLDESK` by the bar's
 height and places the bar in the gap. The bar is a borderless UserForm turned
 into a child window. Excel restores `XLDESK` whenever it re-lays out the window
-(resize, ribbon collapse, formula bar toggle). A 150 ms Windows timer notices
-this and makes room again.
+(resize, ribbon collapse, formula bar toggle). Window events and a 1-second
+`Application.OnTime` heartbeat notice this and make room again.
 
 The bar only lives in the active window. It moves when you switch, and it waits
 in a hidden window of its own when no workbook is open. That way closing an
@@ -128,9 +148,9 @@ script:
 
 ### Notes for editing the code
 
-- **Hide the tab bar (View > Tab Bar) before editing or debugging this add-in
-  in the VBA editor.** The bar's timer calls into VBA every 150 ms. Pausing VBA
-  while it runs, or recompiling under it, can crash Excel.
+- **Stop the tab bar (View > Workbook Tabs > Stop) before editing this add-in
+  in the VBA editor.** Editing the add-in's code resets its VBA state; the bar
+  recovers automatically on the next event or ribbon/shortcut action.
 - Normal operation must not raise errors, not even handled ones. With the VBA
   editor set to *Break on All Errors*, every handled error would stop in the
   debugger. Check for a condition instead of catching the error.

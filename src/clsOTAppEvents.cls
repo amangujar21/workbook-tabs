@@ -21,67 +21,107 @@ Attribute App.VB_VarHelpID = -1
 Private Function Asleep(ByVal Wb As Object) As Boolean
     If Not g_ShuttingDown Then Exit Function
     Asleep = True
-    If Not Wb Is ThisWorkbook Then ReviveSoon
+    If Not g_InShutdown And Not Wb Is ThisWorkbook Then ReviveSoon
 End Function
 
 Private Sub App_NewWorkbook(ByVal Wb As Workbook)
+    On Error Resume Next
     If Asleep(Wb) Then Exit Sub
-    If Not g_Bar Is Nothing Then RequestRefresh
+    If g_Opt.ShowBar Then RequestRefresh
 End Sub
 
 Private Sub App_WorkbookOpen(ByVal Wb As Workbook)
+    On Error Resume Next
     If Asleep(Wb) Then Exit Sub
-    If Not g_Bar Is Nothing Then RequestRefresh
+    If g_Opt.ShowBar Then RequestRefresh
 End Sub
 
 Private Sub App_WorkbookBeforeClose(ByVal Wb As Workbook, Cancel As Boolean)
+    On Error Resume Next
     If Asleep(Wb) Then Exit Sub
     OnWorkbookBeforeClose Wb
 End Sub
 
 Private Sub App_WorkbookAfterSave(ByVal Wb As Workbook, ByVal Success As Boolean)
+    On Error Resume Next
     If Asleep(Wb) Then Exit Sub
     If Not g_Bar Is Nothing Then RefreshTabs
 End Sub
 
 Private Sub App_WindowActivate(ByVal Wb As Workbook, ByVal Wn As Window)
+    On Error Resume Next
     If Asleep(Wb) Then Exit Sub
     OnWindowActivate Wn
 End Sub
 
 Private Sub App_WindowDeactivate(ByVal Wb As Workbook, ByVal Wn As Window)
+    On Error Resume Next
     If Asleep(Wb) Then Exit Sub
     OnWindowDeactivate Wn
 End Sub
 
 Private Sub App_WindowResize(ByVal Wb As Workbook, ByVal Wn As Window)
-    If Asleep(Wb) Then Exit Sub
+    On Error Resume Next
+    ' Do not revive on resize: RestoreDesk during OT_Shutdown resizes XLDESK.
+    If g_ShuttingDown Then Exit Sub
     If Not g_Bar Is Nothing Then
         If HostLayout() Then g_Bar.Render
+        StartHeartbeat
     End If
 End Sub
 
+Private Sub App_ProtectedViewWindowOpen(ByVal Pvw As ProtectedViewWindow)
+    On Error Resume Next
+    If g_ShuttingDown Then Exit Sub
+    OnProtectedViewActivate
+End Sub
+
+Private Sub App_ProtectedViewWindowActivate(ByVal Pvw As ProtectedViewWindow)
+    On Error Resume Next
+    If g_ShuttingDown Then Exit Sub
+    OnProtectedViewActivate
+End Sub
+
+Private Sub App_ProtectedViewWindowDeactivate(ByVal Pvw As ProtectedViewWindow)
+    On Error Resume Next
+    If g_ShuttingDown Then Exit Sub
+    OnProtectedViewLeave
+End Sub
+
+Private Sub App_ProtectedViewWindowBeforeClose(ByVal Pvw As ProtectedViewWindow, ByVal Reason As XlProtectedViewCloseReason, Cancel As Boolean)
+    On Error Resume Next
+    If g_ShuttingDown Then Exit Sub
+    OnProtectedViewLeave
+End Sub
+
 Private Sub App_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+    On Error Resume Next
     If Asleep(Sh.Parent) Then Exit Sub
     CheckDirty Sh.Parent
 End Sub
 
 Private Sub App_SheetCalculate(ByVal Sh As Object)
+    On Error Resume Next
     If Asleep(Sh.Parent) Then Exit Sub
     CheckDirty Sh.Parent
 End Sub
 
 Private Sub App_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)
+    On Error Resume Next
     If Asleep(Sh.Parent) Then Exit Sub
+    If Not g_Bar Is Nothing Then g_Bar.TickHover
     CheckDirty Sh.Parent
 End Sub
 
 Private Sub App_SheetActivate(ByVal Sh As Object)
+    On Error Resume Next
     If Asleep(Sh.Parent) Then Exit Sub
+    If Not g_Bar Is Nothing Then g_Bar.TickHover
     CheckDirty Sh.Parent
 End Sub
 
 Private Sub App_WorkbookNewSheet(ByVal Wb As Workbook, ByVal Sh As Object)
+    On Error Resume Next
     If Asleep(Wb) Then Exit Sub
     CheckDirty Wb
 End Sub

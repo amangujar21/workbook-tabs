@@ -1,10 +1,11 @@
 # Test helper: checks that Excel can always close with the add-in loaded, and
 # that the add-in comes back when a quit is cancelled at "Save changes?".
 # Each run starts its own visible Excel (never touches other instances), loads
-# dist\WorkbookTabs.xlam with Workbooks.Open, runs one scenario and quits.
+# the add-in (dist\WorkbookTabs.xlam unless -AddIn says otherwise) with
+# Workbooks.Open, runs one scenario and quits.
 # Scenarios: closeall-then-quit, quit-with-books, titlebar-close-last,
 #   titlebar-last-dirty-cancel, quit-all-dirty-cancel, unload-addin, uninstall-path
-param([string]$Scenario)
+param([string]$Scenario, [string]$AddIn = (Join-Path (Split-Path $PSScriptRoot) 'dist\WorkbookTabs.xlam'))
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 . "$root\tools\Win32Tools.ps1"
@@ -14,7 +15,7 @@ $xl.Visible = $true
 $xlPid = [uint32]0
 [void][OTWin]::GetWindowThreadProcessId([IntPtr]$xl.Hwnd, [ref]$xlPid)
 $out = @("scenario $Scenario, pid $xlPid")
-$null = $xl.Workbooks.Open("$root\dist\WorkbookTabs.xlam")
+$null = $xl.Workbooks.Open($AddIn)
 Start-Sleep -Milliseconds 800
 $books = @()
 for ($i = 0; $i -lt 3; $i++) { $books += $xl.Workbooks.Add(); Start-Sleep -Milliseconds 500 }

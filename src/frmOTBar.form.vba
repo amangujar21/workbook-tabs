@@ -44,6 +44,8 @@ Private m_DownX As Single
 Private m_DownGlyph As Boolean
 Private m_Dragging As Boolean
 Private m_DropSlot As Long
+Private m_StaleTicks As Long                ' timer ticks with m_DownIdx set but no button down
+Private m_MiddleIdx As Long                 ' tab the middle button went down on
 
 '==============================================================================
 ' Set-up
@@ -51,7 +53,7 @@ Private m_DropSlot As Long
 Private Sub UserForm_Initialize()
     ' StartUpPosition is Manual (set when the add-in is built), so this keeps
     ' the form off-screen until modOTHost has turned it into a child window.
-    Me.Caption = OT_BAR_CAPTION
+    Me.Caption = BarCaption()
     Me.Left = -30000
     Me.Top = -30000
 
@@ -59,6 +61,7 @@ Private Sub UserForm_Initialize()
     m_HoverIdx = -1
     m_DownIdx = -1
     m_DropSlot = -1
+    m_MiddleIdx = -1
 
     Set m_Line = NewLabel()
     m_Line.BackStyle = fmBackStyleOpaque
@@ -211,6 +214,7 @@ Public Sub Render()
                 ' around the active one, plus a chevron that lists them all.
                 m_Overflow = True
                 avail = avail - BTN_W
+                If avail < 1 Then avail = 1     ' very narrow window: never a negative width
                 m_VisCount = Int(avail / MIN_TAB_W)
                 If m_VisCount < 1 Then m_VisCount = 1
                 If m_VisCount > n Then m_VisCount = n
@@ -451,8 +455,21 @@ End Sub
 
 ' Called by the timer: clear hover once the pointer has left the bar.
 Public Sub TickHover()
+    If m_DownIdx >= 0 Then
+        ' The release of a press or drag can get lost (Alt+Tab mid-drag takes
+        ' the mouse capture away). Once no button has been down for two
+        ' ticks, drop the press so the drag marker and hover don't stick.
+        ' (Both buttons are checked: GetAsyncKeyState reads the physical
+        ' buttons, which are swapped for left-handed mice.)
+        If apiGetAsyncKeyState(&H1) >= 0 And apiGetAsyncKeyState(&H2) >= 0 Then
+            m_StaleTicks = m_StaleTicks + 1
+            If m_StaleTicks >= 1 Then CancelPress
+        Else
+            m_StaleTicks = 0
+        End If
+        Exit Sub
+    End If
     If m_HoverIdx < 0 And m_HoverBtn = 0 Then Exit Sub
-    If m_DownIdx >= 0 Then Exit Sub
     If Not CursorOverBar() Then
         SetHover -1, False
         SetBtnHover 0
@@ -469,8 +486,29 @@ Public Sub TabMouseDown(ByVal idx As Long, ByVal Button As Integer, ByVal x As S
         m_DownGlyph = onGlyph
         m_Dragging = False
         m_DropSlot = -1
+        m_StaleTicks = 0
+    ElseIf Button = 4 Then
+        m_MiddleIdx = idx
     End If
 End Sub
+
+Private Sub CancelPress()
+    m_DownIdx = -1
+    m_Dragging = False
+    m_DropSlot = -1
+    m_StaleTicks = 0
+    m_Marker.Visible = False
+    PaintAll
+End Sub
+
+' True when bar position x (points) is on tab idx and the pointer is on the bar.
+Private Function OverTab(ByVal idx As Long, ByVal x As Single) As Boolean
+    Dim t As clsOTTab
+    If idx < m_First Or idx >= m_First + m_VisCount Then Exit Function
+    Set t = m_Tabs(idx - m_First + 1)
+    If x < t.PosX Or x >= t.PosX + t.PosW Then Exit Function
+    OverTab = CursorOverBar()
+End Function
 
 Public Sub TabMouseMove(ByVal idx As Long, ByVal Button As Integer, ByVal x As Single, ByVal onGlyph As Boolean)
     If (Button And 1) <> 0 And m_DownIdx >= 0 Then
@@ -505,13 +543,19 @@ Public Sub TabMouseUp(ByVal idx As Long, ByVal Button As Integer, ByVal x As Sin
             FocusGrid
         ElseIf downIdx = idx Then
             If m_DownGlyph Then
-                If onGlyph Then QueueCommand "close", h
+                If onGlyph Then QueueCommand "close", h Else ReleaseFocusFromBar
             Else
                 QueueCommand "activate", h
             End If
+        Else
+            ReleaseFocusFromBar
         End If
     Case 4
-        If g_Opt.MiddleClose Then QueueCommand "close", h
+        ' Like a browser: only when pressed and released on the same tab.
+        If g_Opt.MiddleClose And m_MiddleIdx = idx Then
+            If OverTab(idx, x) Then QueueCommand "close", h
+        End If
+        m_MiddleIdx = -1
     Case 2
         ShowTabMenu idx
     End Select
@@ -562,6 +606,8 @@ Private Sub UserForm_MouseUp(ByVal Button As Integer, ByVal Shift As Integer, By
         TabMouseUp m_DownIdx, 1, X, False
     ElseIf Button = 2 Then
         ShowBarMenu
+    Else
+        ReleaseFocusFromBar
     End If
 End Sub
 
